@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Red Eye — Skin Moisture Tracker</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<style>
+  :root{
+    --bg:#0f1115; --panel:#171a21; --line:#262b36; --text:#e6e9ef; --muted:#9aa3b2;
+    --accent:#e5484d; --moist:#4aa3ff; --temp:#ffb454; --ok:#3ecf8e;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+       background:var(--bg);color:var(--text)}
+  header{padding:22px 20px 10px;max-width:980px;margin:0 auto}
+  h1{margin:0;font-size:22px;letter-spacing:.2px}
+  h1 .dot{color:var(--accent)}
+  .sub{color:var(--muted);font-size:13px;margin-top:4px}
+  main{max-width:980px;margin:0 auto;padding:10px 20px 60px}
+  .bar{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin:14px 0}
+  button{appearance:none;border:1px solid var(--line);background:var(--panel);color:var(--text);
+         padding:10px 16px;border-radius:10px;font-size:14px;cursor:pointer;transition:.15s}
+  button:hover:not(:disabled){border-color:#3a4150;background:#1d212a}
+  button:disabled{opacity:.45;cursor:default}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
+  button.danger{border-color:#5a2b2d;color:#ff8a8e}
+  .status{margin-left:auto;font-size:13px;color:var(--muted);display:flex;align-items:center;gap:8px}
+  .pill{width:9px;height:9px;border-radius:50%;background:#555}
+  .pill.on{background:var(--ok);box-shadow:0 0 8px var(--ok)}
+  .panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px;margin:14px 0}
+  .stats{display:flex;gap:26px;flex-wrap:wrap}
+  .stat .n{font-size:26px;font-weight:700}
+  .stat .l{font-size:12px;color:var(--muted)}
+  canvas{max-height:340px}
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th,td{text-align:right;padding:7px 10px;border-bottom:1px solid var(--line)}
+  th:first-child,td:first-child{text-align:left}
+  th{color:var(--muted);font-weight:600;position:sticky;top:0;background:var(--panel)}
+  .tablewrap{max-height:320px;overflow:auto;border-radius:10px}
+  .note{font-size:12.5px;color:var(--muted)}
+  .warn{background:#2a1d1f;border:1px solid #5a2b2d;color:#ffb3b6;padding:12px 14px;border-radius:10px;margin:14px 0;font-size:13.5px}
+  a{color:var(--moist)}
+  .empty{color:var(--muted);text-align:center;padding:30px}
+</style>
+</head>
+<body>
+<header>
+  <h1>Red Eye <span class="dot">●</span> Skin Moisture Tracker</h1>
+  <div class="sub">Connect over Bluetooth, download your tap‑to‑measure log, graph it, and clear it.</div>
+</header>
+
+<main>
+  <div id="unsupported" class="warn" style="display:none">
+    ⚠️ This browser doesn't support <b>Web Bluetooth</b>. Use <b>Chrome</b> or <b>Edge</b>
+    on desktop or Android. (Safari and iOS/iPhone are not supported by Apple.)
+  </div>
+
+  <div class="bar">
+    <button id="connect" class="primary">Connect device</button>
+    <button id="refresh" disabled>Refresh log</button>
+    <button id="export" disabled>Export CSV</button>
+    <button id="clear" class="danger" disabled>Clear logs</button>
+    <div class="status"><span id="pill" class="pill"></span><span id="status">Disconnected</span></div>
+  </div>
+
+  <div class="panel stats">
+    <div class="stat"><div class="n" id="s-count">—</div><div class="l">measurements</div></div>
+    <div class="stat"><div class="n" id="s-last">—</div><div class="l">latest moisture (pF)</div></div>
+    <div class="stat"><div class="n" id="s-temp">—</div><div class="l">latest temp (°C)</div></div>
+    <div class="stat"><div class="n" id="s-avg">—</div><div class="l">avg moisture (pF)</div></div>
+  </div>
+
+  <div class="panel">
+    <canvas id="chart"></canvas>
+  </div>
+
+  <div class="panel">
+    <div class="tablewrap">
+      <table>
+        <thead><tr><th>#</th><th>t (s, since boot)</th><th>moisture (pF)</th><th>temp (°C)</th></tr></thead>
+        <tbody id="rows"><tr><td colspan="4" class="empty">No data yet — connect and the log downloads automatically.</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+
+  <p class="note">
+    Talks to the device's Nordic UART service. The firmware auto‑sends the log on connect;
+    <b>Refresh</b> re‑requests it (<code>d</code>), <b>Clear logs</b> erases it on the device (<code>c</code>).
+    Readings persist in the device's flash across power cycles. Times are relative to the device's
+    last boot (no real‑time clock yet).
+  </p>
+</main>
+
+<script>
+const NUS    = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
+const NUS_RX = '6e400002-b5a3-f393-e0a9-e50e24dcca9e'; // write to device
+const NUS_TX = '6e400003-b5a3-f393-e0a9-e50e24dcca9e'; // notify from device
+
+let device=null, rxChar=null, txChar=null, rxBuffer='', readings=[], chart=null;
+
+const $ = id => document.getElementById(id);
+const dec = new TextDecoder(), enc = new TextEncoder();
+
+if(!navigator.bluetooth){ $('unsupported').style.display='block'; }
+
+function setConnected(on, label){
+  $('pill').classList.toggle('on', on);
+  $('status').textContent = label || (on ? 'Connected' : 'Disconnected');
+  $('refresh').disabled = !on; $('clear').disabled = !on;
+  $('connect').textContent = on ? 'Disconnect' : 'Connect device';
+}
+
+async function connect(){
+  if(device && device.gatt.connected){ device.gatt.disconnect(); return; }
+  try{
+    setConnected(false,'Requesting device…');
+    device = await navigator.bluetooth.requestDevice({
+      filters:[{ name:'RedEye Moisture' }],
+      optionalServices:[NUS]
+    });
+    device.addEventListener('gattserverdisconnected', ()=>setConnected(false));
+    setConnected(false,'Connecting…');
+    const server = await device.gatt.connect();
+    const svc = await server.getPrimaryService(NUS);
+    rxChar = await svc.getCharacteristic(NUS_RX);
+    txChar = await svc.getCharacteristic(NUS_TX);
+    await txChar.startNotifications();
+    txChar.addEventListener('characteristicvaluechanged', onData);
+    setConnected(true, 'Connected to ' + device.name);
+    // device auto-dumps ~1.5s after connect; nudge it too
+    rxBuffer='';
+    setTimeout(()=>send('d'), 2000);
+  }catch(e){
+    setConnected(false, e.name==='NotFoundError' ? 'No device selected' : ('Error: '+e.message));
+  }
+}
+
+async function send(cmd){
+  if(!rxChar) return;
+  const data = enc.encode(cmd);
+  try{ await rxChar.writeValueWithoutResponse(data); }
+  catch(_){ try{ await rxChar.writeValue(data); }catch(e){ console.warn(e); } }
+}
+
+function onData(ev){
+  rxBuffer += dec.decode(ev.target.value);
+  if(rxBuffer.includes('=== end ===')){
+    parse(rxBuffer); rxBuffer='';
+  }
+}
+
+function parse(text){
+  const out=[];
+  for(const raw of text.split('\n')){
+    const line=raw.trim();
+    const m=line.match(/^(\d+),(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?|nan)$/i);
+    if(m) out.push({ t:+m[1], moisture:+m[2], temp:(/nan/i.test(m[3])?NaN:+m[3]) });
+  }
+  readings=out;
+  render();
+}
+
+function render(){
+  const n=readings.length;
+  $('s-count').textContent = n;
+  $('export').disabled = n===0;
+  if(n){
+    const last=readings[n-1];
+    $('s-last').textContent = last.moisture.toFixed(1);
+    $('s-temp').textContent = isNaN(last.temp)?'—':last.temp.toFixed(1);
+    $('s-avg').textContent  = (readings.reduce((a,r)=>a+r.moisture,0)/n).toFixed(1);
+  } else { $('s-last').textContent=$('s-temp').textContent=$('s-avg').textContent='—'; }
+
+  const tb=$('rows');
+  tb.innerHTML = n ? '' : '<tr><td colspan="4" class="empty">Log is empty.</td></tr>';
+  readings.forEach((r,i)=>{
+    const tr=document.createElement('tr');
+    tr.innerHTML = `<td>${i+1}</td><td>${(r.t/1000).toFixed(1)}</td>`+
+                   `<td>${r.moisture.toFixed(3)}</td><td>${isNaN(r.temp)?'—':r.temp.toFixed(2)}</td>`;
+    tb.appendChild(tr);
+  });
+
+  const labels=readings.map((_,i)=>i+1);
+  const moist=readings.map(r=>r.moisture);
+  const temp=readings.map(r=>isNaN(r.temp)?null:r.temp);
+  if(!chart){
+    chart=new Chart($('chart'),{
+      type:'line',
+      data:{labels,datasets:[
+        {label:'Moisture (pF)',data:moist,borderColor:'#4aa3ff',backgroundColor:'#4aa3ff22',
+         yAxisID:'y',tension:.25,pointRadius:3,fill:true},
+        {label:'Temp (°C)',data:temp,borderColor:'#ffb454',backgroundColor:'#ffb45400',
+         yAxisID:'y1',tension:.25,pointRadius:2}
+      ]},
+      options:{responsive:true,interaction:{mode:'index',intersect:false},
+        scales:{
+          x:{title:{display:true,text:'measurement #'},grid:{color:'#262b36'},ticks:{color:'#9aa3b2'}},
+          y:{position:'left',title:{display:true,text:'moisture (pF)'},grid:{color:'#262b36'},ticks:{color:'#9aa3b2'}},
+          y1:{position:'right',title:{display:true,text:'temp (°C)'},grid:{drawOnChartArea:false},ticks:{color:'#9aa3b2'}}
+        },
+        plugins:{legend:{labels:{color:'#e6e9ef'}}}}
+    });
+  } else {
+    chart.data.labels=labels;
+    chart.data.datasets[0].data=moist;
+    chart.data.datasets[1].data=temp;
+    chart.update();
+  }
+}
+
+function exportCsv(){
+  const lines=['index,t_ms,moisture_pf,temp_c',
+    ...readings.map((r,i)=>`${i+1},${r.t},${r.moisture},${isNaN(r.temp)?'':r.temp}`)];
+  const blob=new Blob([lines.join('\n')],{type:'text/csv'});
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(blob); a.download='redeye_log.csv'; a.click();
+  URL.revokeObjectURL(a.href);
+}
+
+async function clearLogs(){
+  if(!confirm('Erase all measurements on the device? This cannot be undone.')) return;
+  await send('c');
+  setTimeout(()=>{ rxBuffer=''; send('d'); }, 400);
+}
+
+$('connect').onclick=connect;
+$('refresh').onclick=()=>{ rxBuffer=''; send('d'); };
+$('export').onclick=exportCsv;
+$('clear').onclick=clearLogs;
+</script>
+</body>
+</html>
